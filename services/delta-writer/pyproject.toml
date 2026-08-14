@@ -1,0 +1,17 @@
+[project]
+name = "delta-writer"
+version = "1.0.0"
+description = "Consome eventos CDC do Kafka e grava tabelas Delta no S3."
+requires-python = ">=3.12"
+
+dependencies = [
+    "boto3>=1.35,<2",
+    "confluent-kafka>=2.6,<3",
+    "deltalake>=0.24",
+    "pydantic>=2.9,<3",
+    "pydantic-settings>=2.6,<3",
+    "pyarrow>=18",
+]
+
+[tool.uv]
+package = false

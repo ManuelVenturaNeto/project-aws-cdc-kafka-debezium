@@ -1,0 +1,15 @@
+[project]
+name = "delta-otimizer"
+version = "1.0.0"
+description = "Compacta arquivos pequenos das tabelas Delta no S3."
+requires-python = ">=3.12"
+
+dependencies = [
+    "boto3>=1.35,<2",
+    "deltalake>=0.24",
+    "pydantic>=2.9,<3",
+    "pydantic-settings>=2.6,<3",
+]
+
+[tool.uv]
+package = false
