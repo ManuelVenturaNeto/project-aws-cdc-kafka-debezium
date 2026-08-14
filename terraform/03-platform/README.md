@@ -576,7 +576,8 @@ O sintoma do modo errado é `volume node affinity conflict` nos eventos do pod.
 ```hcl
 resource "kubernetes_service_v1" "kafka" {
   spec {
-    cluster_ip = "None"
+    cluster_ip                  = "None"
+    publish_not_ready_addresses = true
     ...
   }
 }
@@ -594,6 +595,68 @@ resource "kubernetes_service_v1" "kafka" {
 **Por que o Kafka precisa disso.** Um cliente Kafka não fala com "um broker qualquer". Ele descobre a topologia do cluster, aprende qual broker é líder de qual partição, e conecta **diretamente naquele broker**. Um IP virtual que sorteia destinos quebraria o protocolo.
 
 Com Service headless + StatefulSet, cada broker ganha um endereço estável e previsível — e é isso que se anuncia em `KAFKA_ADVERTISED_LISTENERS`.
+
+### `publish_not_ready_addresses`
+
+**Por padrão, um Service só publica no DNS os pods que estão `Ready`.** Faz sentido para um Service comum: você não quer mandar tráfego para um pod quebrado.
+
+Mas o Kafka em KRaft precisa resolver **o próprio nome** durante a inicialização, para falar com o quorum de controllers:
+
+```hcl
+KAFKA_CONTROLLER_QUORUM_VOTERS = "0@kafka-0.kafka.cdc.svc.cluster.local:9093"
+```
+
+E aí nasce um deadlock perfeito:
+
+```
+Kafka inicia
+  -> tenta resolver kafka-0.kafka.cdc.svc.cluster.local
+     -> o DNS nao tem o registro, porque o pod nao esta Ready
+        -> o pod so fica Ready quando a readinessProbe na 9092 responder
+           -> a probe so responde quando o Kafka subir
+              -> o Kafka nao sobe porque nao resolveu o proprio nome
+```
+
+O sintoma seria `UnknownHostException` no log.
+
+`publish_not_ready_addresses = true` manda o Kubernetes criar o registro DNS **assim que o pod recebe IP**, sem esperar o `Ready`. É exatamente para isso que o campo existe: Kafka, ZooKeeper e Cassandra em StatefulSet enfrentam esse risco, porque todos precisam formar quorum antes de estarem operacionais.
+
+*(Com uma réplica só, em modo combinado broker+controller, o nó fala consigo mesmo e o problema pode não aparecer. A linha está aqui como precaução — ela passa a ser obrigatória no dia em que houver mais de um broker.)*
+
+Não enfraquece nada. O acesso normal ao Kafka é pelo nome do pod, não pelo Service, e o `kafka-connect` — que usa Service comum — continua recebendo tráfego só quando está pronto.
+
+### `KAFKA_LOG_DIRS` aponta para um subdiretório, não para a raiz do volume
+
+```hcl
+env {
+  name  = "KAFKA_LOG_DIRS"
+  value = "/var/lib/kafka/data/logs"
+}
+```
+
+Repare no `/logs` no fim. Sem ele, o Kafka **não sobe** — e o erro não tem relação óbvia com a causa:
+
+```
+KafkaException: Found directory /var/lib/kafka/data/lost+found,
+'lost+found' is not in the form of topic-partition
+Kafka's log directories (and children) should only contain Kafka topic data.
+```
+
+**Por que existe um `lost+found`.** Quando o CSI driver provisiona o volume EBS, ele o formata em **ext4**. Todo sistema de arquivos ext4 cria, na raiz, um diretório chamado `lost+found` — é onde o `fsck` deposita arquivos órfãos ao recuperar o disco de uma falha.
+
+O volume é montado em `/var/lib/kafka/data`, então esse diretório aparece exatamente onde o Kafka espera encontrar apenas dados de tópico. E o Kafka é rígido: tudo dentro de `log.dirs` precisa ter a forma `topico-particao`. Ele encontra `lost+found`, não reconhece, e aborta com `fatal fault`.
+
+A solução é não usar a raiz do volume como `log.dirs`. Apontando para `data/logs`, o Kafka cria e gerencia esse subdiretório, e o `lost+found` fica ao lado, ignorado:
+
+```
+/var/lib/kafka/data/
+├── lost+found     <- do ext4, o Kafka nem olha
+└── logs/          <- log.dirs de verdade
+```
+
+**Isso vale para qualquer volume em bloco**, não só EBS: GCE PD, Azure Disk, Ceph RBD. Sempre que o `log.dirs` for a raiz de um volume formatado, o mesmo erro aparece.
+
+A alternativa seria `sub_path = "logs"` no `volume_mount`, que monta o subdiretório do volume direto em `/var/lib/kafka/data`. Funciona igual; escolhemos a variável de ambiente por ser visível na configuração, sem depender de um comportamento do Kubernetes.
 
 ### O StatefulSet
 

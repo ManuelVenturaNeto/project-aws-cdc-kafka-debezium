@@ -103,9 +103,9 @@ variable "generator_load" {
   })
 
   default = {
-    insert = 0
-    update = 0
-    delete = 0
+    insert = 1
+    update = 1
+    delete = 1
   }
 }
 

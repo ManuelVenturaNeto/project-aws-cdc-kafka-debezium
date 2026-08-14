@@ -6,7 +6,8 @@ resource "kubernetes_service_v1" "kafka" {
   }
 
   spec {
-    cluster_ip = "None"
+    cluster_ip                  = "None"
+    publish_not_ready_addresses = true
 
     selector = {
       "app.kubernetes.io/name" = "kafka"
@@ -139,7 +140,7 @@ resource "kubernetes_stateful_set_v1" "kafka" {
 
           env {
             name  = "KAFKA_LOG_DIRS"
-            value = "/var/lib/kafka/data"
+            value = "/var/lib/kafka/data/logs"
           }
 
           env {
