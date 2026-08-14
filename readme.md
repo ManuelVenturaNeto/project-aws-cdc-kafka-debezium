@@ -3,7 +3,7 @@ aws login
 ```
 
 
-``` SQL
+``` SQL - Amazon Athena
 CREATE DATABASE cdc;
 
 
