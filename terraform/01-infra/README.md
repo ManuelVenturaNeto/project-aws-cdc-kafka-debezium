@@ -418,16 +418,6 @@ for d in 01-infra 02-images 03-platform; do
 done
 ```
 
-O sintoma de um link quebrado é o Terraform reclamar de um arquivo que o `ls` mostra:
-
-```
-Error: Failed to read file
-The file "shared.tf" could not be read.
-```
-
-Isso significa que o alvo em `terraform/` foi apagado ou movido. Apagar os dois arquivos reais
-quebra as três camadas de uma vez.
-
 ---                             |---                                                |
 | `region`                       | provider, endpoint do S3, comando de token do EKS |
 | `name_prefix`                  | prefixo de todo nome de recurso                   |
@@ -725,7 +715,59 @@ O node group fica em **uma AZ só**, a primeira. Três motivos:
 
 **O que se perde:** se a `us-east-1a` inteira cair, o cluster todo cai. Em produção seria inaceitável. Num ambiente de aprendizado, é irrelevante — e um multi-AZ mal feito é *pior* que um single-AZ honesto, porque dá falsa sensação de resiliência e ainda cobra mais.
 
-**Quando mudar:** para produção, use as duas subnets e rode 3 brokers Kafka com `replicationFactor = 3`. Aí a resiliência vem da replicação do Kafka, não do disco.
+### O que aconteceria ao usar as duas subnets
+
+Vale destrinchar, porque a mudança parece inofensiva e não é:
+
+```hcl
+node_subnet_ids = [module.vpc.private_subnets[0], module.vpc.private_subnets[1]]
+```
+
+**Mecanicamente**, esse valor alimenta uma linha só, `subnet_ids` do node group em `eks.tf`. Por baixo o node group é um Auto Scaling Group, e um ASG com duas subnets aplica **balanceamento automático entre AZs**: com `node_count = 2`, o resultado é um node em cada zona. O control plane do EKS não muda em nada — ele já recebe as duas subnets em `eks.tf`.
+
+**No apply**, depende do estado. Do zero, é trivial: o node group nasce espalhado. Com o cluster no ar, é destrutivo — a API do EKS não sabe alterar subnets de um node group existente (`UpdateNodegroupConfig` aceita labels, taints e scaling, não subnets), então o provider marca o campo como `ForceNew`:
+
+```
+# ...aws_eks_node_group.this[0] must be replaced
+~ subnet_ids = [...] # forces replacement
+```
+
+Node group destruído e recriado: os 2 nodes somem de uma vez, todos os pods são despejados, e não há capacidade sobrando para reagendar durante a troca. É indisponibilidade total até os novos nodes registrarem.
+
+**O problema que fica**, mesmo depois de tudo subir, é o volume do Kafka. A StorageClass usa `volume_binding_mode = "WaitForFirstConsumer"`, que evita o erro clássico: o EBS só é criado depois que o scheduler escolhe o node, então ele sempre nasce na AZ certa. A primeira subida funciona. O conflito aparece no **segundo agendamento** — o PV carrega `nodeAffinity` para a zona onde nasceu, e o PVC é retido (`when_scaled = "Retain"`). Se o node de `1a` morrer e o pod for reagendado para o node de `1b`:
+
+```
+0/2 nodes are available: 1 node(s) had volume node affinity conflict,
+1 node(s) didn't match Pod's node affinity/selector.
+```
+
+Não é transitório. Com `replicas = 1` e sem `topologySpreadConstraints`, é uma moeda a cada reciclagem de node, e a saída é apagar o PVC (perdendo os dados) ou forçar um node de volta na zona do volume.
+
+**E a resiliência esperada não vem**, porque tudo que importa continua ancorado numa AZ só:
+
+| Componente         | Onde vive             | Se a AZ do NAT cair                        |
+|---                 |---                    |---                                         |
+| NAT Gateway        | `1a` (single)         | node de `1b` perde saída e não puxa imagem |
+| Volume do Kafka    | onde nasceu           | dados indisponíveis se era `1a`            |
+| Kafka              | `replicas = 1`        | não há réplica para assumir                |
+| RDS Postgres       | `multi_az = false`    | a fonte do CDC sai do ar                   |
+| delta-writer, Connect | stateless          | sobrevivem, sem nada para consumir         |
+
+O saldo seria um node vivo em `1b`, sem rede de saída, sem broker e sem banco — depois de pagar tráfego cross-AZ o mês inteiro.
+
+**O que se ganharia de fato** são duas coisas menores, mas reais: `InsufficientInstanceCapacity` é por AZ, então o node group passa a ter para onde crescer quando uma zona esgota; e o raio de uma falha de hardware individual diminui, desde que o pod afetado não tenha PVC.
+
+**Se ainda assim quiser espalhar**, o mínimo para não quebrar o Kafka é prendê-lo a uma zona, deixando só os pods stateless usarem as duas. Basta somar um `match_expressions` ao `nodeAffinity` que a camada 03 já monta:
+
+```hcl
+match_expressions {
+  key      = "topology.kubernetes.io/zone"
+  operator = "In"
+  values   = ["us-east-1a"]
+}
+```
+
+**Quando mudar de verdade:** para produção, as duas subnets **mais** `one_nat_gateway_per_az = true`, `multi_az = true` no RDS e 3 brokers Kafka com `replicationFactor = 3`. Aí a resiliência vem da replicação do Kafka, não do disco, e a distribuição dos nodes passa a comprar alguma coisa.
 
 ---
 
@@ -744,6 +786,64 @@ Um **módulo** é código Terraform reutilizável. Este é oficial da comunidade
 
 **Versão travada** (`6.6.1`, não `~> 6.0`) porque módulos mudam nomes de argumentos entre versões com mais liberdade que providers. Um `init -upgrade` desavisado pode quebrar o código.
 
+### Onde ler a documentação de um módulo
+
+O `source` mapeia direto para uma URL do registry:
+
+```
+source  = "terraform-aws-modules/vpc/aws"
+version = "6.6.1"
+
+https://registry.terraform.io/modules/terraform-aws-modules/vpc/aws/6.6.1
+                                      └────────┬────────┘ └┬┘ └┬┘ └──┬──┘
+                                            namespace    nome prov. versão
+```
+
+Sempre inclua a versão na URL. A página padrão mostra a última publicada, que pode aceitar argumentos que a `6.6.1` não conhece. Na aba **Inputs** ficam todas as variáveis; na **Outputs**, tudo que o módulo devolve (`vpc_id`, `private_subnets`, `private_route_table_ids`).
+
+**O melhor caminho, porém, é o código local.** O `init` já baixou o módulo:
+
+```
+.terraform/modules/vpc/variables.tf   todos os inputs, com defaults
+.terraform/modules/vpc/outputs.tf     todos os outputs
+.terraform/modules/vpc/main.tf        o que ele realmente cria
+```
+
+A página do registry é **gerada** desses arquivos (via `terraform-docs`), então nunca tem mais informação que o fonte — e o fonte responde as perguntas que a doc não responde. Exemplo real: para saber quantas route tables privadas existem com `single_nat_gateway = true`, não há nada na doc; está em `main.tf`, na expressão `nat_gateway_count`.
+
+Para **funções da linguagem**, como `cidrsubnet`, a fonte é outra — elas não pertencem a módulo nem a provider:
+
+```
+https://developer.hashicorp.com/terraform/language/functions/cidrsubnet
+                                                             └───┬────┘
+                                                          nome da função
+```
+
+E para experimentar sem aplicar nada, existe o `terraform console`:
+
+```bash
+terraform console
+> cidrsubnet("10.0.0.0/16", 8, 101)
+"10.0.101.0/24"
+> slice(["a","b","c"], 0, 2)
+["a", "b"]
+```
+
+Ele avalia qualquer expressão HCL, inclusive `local.azs` e `module.vpc.vpc_id` quando já existe state. É a melhor ferramenta de estudo do Terraform.
+
+### Subnets
+
+Antes das subnets, uma distinção que organiza tudo o mais:
+
+| Recurso    | Escopo       | Consequência                                    |
+|---         |---           |---                                              |
+| **VPC**    | **Regional** | existe em `us-east-1` inteira, todas as AZs     |
+| **Subnet** | **Zonal**    | vive em **uma** AZ, escolhida na criação, para sempre |
+
+A VPC é só um espaço de endereçamento (`10.0.0.0/16`) mais um roteador implícito — ela não fica em AZ nenhuma. Quem materializa presença física numa zona é a subnet.
+
+Por isso `azs = local.azs` não configura a VPC: define **em quais AZs o módulo vai espalhar as subnets**. O módulo faz o pareamento por índice — o primeiro CIDR da lista vai para a primeira AZ, o segundo para a segunda.
+
 ```hcl
 private_subnets = [cidrsubnet(var.vpc_cidr, 8, 1), cidrsubnet(var.vpc_cidr, 8, 2)]
 public_subnets  = [cidrsubnet(var.vpc_cidr, 8, 101), cidrsubnet(var.vpc_cidr, 8, 102)]
@@ -756,6 +856,10 @@ cidrsubnet("10.0.0.0/16", 8, 1)   -> 10.0.1.0/24
                           │  └── qual sub-rede (a de número 1)
                           └───── /16 + 8 = /24
 ```
+
+Somar 8 bits à máscara dá 8 bits de seleção, ou seja **2⁸ = 256 sub-redes `/24` possíveis**, numeradas de 0 a 255. Como a fronteira caiu exatamente no octeto, o número da rede aparece literalmente no terceiro octeto do endereço — `101` vira `10.0.101.0/24`. Isso é coincidência conveniente desta máscara, não regra geral: com `cidrsubnet("10.0.0.0/16", 4, 1)` o resultado seria `10.16.0.0/20`.
+
+A numeração `1, 2` para privadas e `101, 102` para públicas é convenção pura. Ela deixa a faixa de `10.0.3.0/24` até `10.0.100.0/24` livre, para acrescentar subnets privadas depois sem esbarrar nas públicas.
 
 Resultado:
 
@@ -813,6 +917,25 @@ Nenhum é "internet" de verdade — são serviços da própria AWS. Mas o caminh
 
 **Falha:** esquecer o NAT com nodes em subnet privada. O node sobe, entra no cluster, e todo pod fica em `ErrImagePull`. O erro fala de timeout ao contatar o ECR, não de rede — leva tempo até se perceber que falta rota de saída.
 
+**Uma consequência silenciosa do `single_nat_gateway`:** ele muda também o número de **tabelas de rota privadas**. O módulo cria uma por NAT (`main.tf`, `nat_gateway_count`), então aqui existe **uma só**, compartilhada pelas duas subnets privadas. Isso reaparece logo abaixo, no endpoint de S3.
+
+### DNS da VPC
+
+```hcl
+enable_dns_support   = true
+enable_dns_hostnames = true
+```
+
+São duas coisas diferentes, e ambas são pré-requisito do EKS — o cluster não sobe sem elas.
+
+**`enable_dns_support`** liga o resolvedor DNS da própria VPC, que fica sempre no segundo IP do bloco (aqui, `10.0.0.2`). Sem ele nada dentro da VPC resolve nome nenhum: nem o endpoint do RDS, nem `s3.amazonaws.com`, e o CoreDNS do cluster não tem para onde encaminhar consultas externas. Na prática nunca se desliga.
+
+**`enable_dns_hostnames`** faz duas coisas: dá nome DNS interno a cada instância (`ip-10-0-1-42.ec2.internal`) e — o que importa de verdade — faz nomes públicos de serviços AWS resolverem para o **IP privado** quando consultados de dentro da VPC.
+
+O efeito é concreto. O RDS entrega um endpoint como `project-cdc-postgres.abc123.us-east-1.rds.amazonaws.com`. Consultado de fora, resolveria para IP público. Consultado de dentro da VPC com esta flag, resolve para o IP privado da instância, e o tráfego do Debezium até o Postgres nunca sai da VPC.
+
+O mesmo mecanismo sustenta o endpoint da próxima seção: **sem `enable_dns_hostnames`, o Gateway Endpoint de S3 não funciona**, porque o nome `s3.us-east-1.amazonaws.com` continuaria resolvendo para o IP público e o pacote iria pelo NAT.
+
 ### Gateway Endpoint de S3
 
 ```hcl
@@ -836,6 +959,33 @@ Este é Gateway, então é **grátis**. Duas razões para tê-lo mesmo com NAT:
 
 **2. Pull de imagem mais rápido.** As camadas das imagens do ECR ficam em S3.
 
+**Como ele funciona por dentro.** Um Gateway Endpoint não é servidor nem ENI — não tem IP e não custa nada porque é apenas **uma entrada de rota**. Ao criá-lo, a AWS injeta nas route tables indicadas:
+
+```
+0.0.0.0/0    -> nat-xxxxx     (rota que já existia)
+pl-63a5400   -> vpce-xxxxx    (injetada pelo endpoint)
+```
+
+`pl-63a5400` é uma **prefix list**, uma lista gerenciada pela AWS com todas as faixas de IP do S3 naquela região. Como ela é muito mais específica que `0.0.0.0/0`, vence no *longest prefix match* e o tráfego para o S3 passa a ir direto pela rede interna da AWS. Todo o resto continua saindo pelo NAT, sem alteração.
+
+```hcl
+route_table_ids = module.vpc.private_route_table_ids
+```
+
+Este argumento é o coração do recurso: **a rota só aparece nas route tables listadas aqui**. Como `single_nat_gateway = true` faz o módulo criar uma única route table privada, esse output tem **um elemento só**, e ele cobre as duas subnets privadas. As públicas ficam de fora de propósito — já têm rota direta pelo IGW e não pagam NAT.
+
+**Limitações que valem saber:**
+
+| Limitação                       | Efeito                                                        |
+|---                              |---                                                            |
+| Só funciona **de dentro da VPC**| cliente externo não usa esse caminho                          |
+| Só a **mesma região**           | bucket em `sa-east-1` volta a sair pelo NAT                   |
+| Só **S3 e DynamoDB**            | ECR exige endpoints do tipo Interface, que são pagos          |
+
+Sobre o ECR: as chamadas de API (`ecr.api`, `ecr.dkr`) continuam passando pelo NAT, mas o download das camadas se beneficia deste endpoint, porque elas moram em S3.
+
+O argumento opcional `policy` permitiria restringir quais buckets são alcançáveis pelo endpoint. Não é usado aqui — vale a policy padrão, permissiva, e o controle de acesso fica todo no IAM role `delta_writer`.
+
 ### Tags de subnet
 
 ```hcl
@@ -844,6 +994,10 @@ private_subnet_tags = { "kubernetes.io/role/internal-elb" = "1" }
 ```
 
 O AWS Load Balancer Controller **procura subnets por tag** quando precisa criar um ELB. Sem elas, criar um `Service` do tipo `LoadBalancer` falha com `could not find any suitable subnets`.
+
+Essas tags não significam nada para a AWS — são um **canal de descoberta** que o Kubernetes lê. O problema que resolvem: um `Service type: LoadBalancer` não diz em quais subnets o balanceador deve nascer, então o controller consulta a API da EC2 e usa a tag como resposta. `role/elb` marca onde pode criar balanceador voltado para a internet; `role/internal-elb`, onde pode criar balanceador interno. O valor `"1"` é apenas marcador de presença — o controller verifica se a tag existe, não o conteúdo.
+
+Note que quem aplica as tags é o **módulo**: `public_subnet_tags` e `private_subnet_tags` são inputs que ele repassa para as subnets que cria. Por isso a sintaxe é um mapa dentro da chamada do módulo, e não um `tags` em algum `resource`.
 
 Este projeto não usa `LoadBalancer` — o acesso é por `kubectl port-forward`. As tags ficam porque não custam nada e evitam um debug irritante no dia em que você quiser expor algo.
 
@@ -1326,6 +1480,38 @@ aws_ecr_repository.this["data-generator"]
 ```
 
 Remover um item da lista afeta só ele.
+
+### Por que o nome `this`
+
+O segundo rótulo de um `resource` é um identificador **interno do Terraform**. Não vai para a AWS, não aparece no console, não influencia nada além do endereço do recurso no código e no state. Você pode escrever o que quiser.
+
+`this` é convenção, e a razão é que o endereço completo já carrega o tipo:
+
+```
+aws_ecr_repository.this             # o tipo já diz "repository"
+aws_ecr_repository.cdc_repository   # "repository" duas vezes
+```
+
+O nome existe para **desambiguar entre recursos do mesmo tipo no mesmo módulo**. Quando existe um só, qualquer nome descritivo acaba repetindo o tipo. Daí `this`: "o recurso principal deste arquivo". É a mesma convenção dos módulos oficiais do registry, onde o endereço externo (`module.vpc`) já diz tudo e o nome interno não acrescentaria informação.
+
+O nome deve ser descritivo quando há mais de um recurso do mesmo tipo, ou quando ele carrega uma **intenção** que o tipo não expressa. Os dois casos aparecem neste projeto:
+
+```
+aws_iam_role.ebs_csi                        # dois roles -> nome obrigatório
+aws_iam_role.delta_writer
+aws_ecr_lifecycle_policy.expire_untagged    # o tipo não diz o que a regra faz
+```
+
+**Renomear não é edição de texto.** O nome faz parte do endereço no state. Trocar `this` por outra coisa e aplicar faz o Terraform enxergar um recurso que sumiu e outro que apareceu — ele planeja **destruir e recriar** os 4 repositórios, com as imagens dentro. Para renomear preservando o state existe o bloco `moved`:
+
+```hcl
+moved {
+  from = aws_ecr_repository.this
+  to   = aws_ecr_repository.images
+}
+```
+
+Ele instrui o Terraform a apenas atualizar o endereço no state. O bloco pode ser removido do código depois que o apply rodar uma vez. Ainda seria preciso atualizar as referências em `outputs.tf` e o `for_each` da lifecycle policy.
 
 **A barra no nome** (`project-cdc/kafka`) cria um namespace. É apenas convenção de nomenclatura; o ECR não tem hierarquia de verdade. A URL final fica:
 
